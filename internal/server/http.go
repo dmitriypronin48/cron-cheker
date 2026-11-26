@@ -1,7 +1,9 @@
-// Package server implements the cron-checker HTTP server, UI and poller.
+// Package server implements the cron-checker HTTP server: it receives
+// agent reports (push model), serves the Web UI and the JSON API.
 package server
 
 import (
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -29,6 +31,7 @@ type Server struct {
 	tmpl    *template.Template
 	metrics *Metrics
 	log     *slog.Logger
+	token   string
 	router  http.Handler
 }
 
@@ -37,8 +40,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.router.ServeHTTP(w, r)
 }
 
-// NewServer builds the chi router.
-func NewServer(st *store.Store, metrics *Metrics, log *slog.Logger) (*Server, error) {
+// NewServer builds the chi router. token is the shared secret agents use
+// to push reports (Authorization: Bearer <token>).
+func NewServer(st *store.Store, metrics *Metrics, log *slog.Logger, token string) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -46,7 +50,7 @@ func NewServer(st *store.Store, metrics *Metrics, log *slog.Logger) (*Server, er
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{st: st, tmpl: tmpl, metrics: metrics, log: log}
+	s := &Server{st: st, tmpl: tmpl, metrics: metrics, log: log, token: token}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.RealIP, middleware.Recoverer)
@@ -61,9 +65,11 @@ func NewServer(st *store.Store, metrics *Metrics, log *slog.Logger) (*Server, er
 	r.Handle("/static/*", http.StripPrefix("/static/", http.FileServerFS(staticFS)))
 
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Post("/report", s.handleAPIReport)
 		r.Get("/agents", s.handleAPIAgents)
 		r.Get("/agents/{id}/cron", s.handleAPIAgentCron)
 		r.Get("/agents/{id}/history", s.handleAPIAgentHistory)
+		r.Delete("/agents/{id}", s.handleAPIDeleteAgent)
 		r.Post("/entries/{id}/ack", s.handleAPIAck)
 		r.Post("/entries/ack-block", s.handleAPIAckBlock)
 		r.Get("/search", s.handleAPISearch)
@@ -71,6 +77,7 @@ func NewServer(st *store.Store, metrics *Metrics, log *slog.Logger) (*Server, er
 
 	r.Get("/", s.handleIndex)
 	r.Get("/agents/{id}", s.handleAgent)
+	r.Post("/agents/{id}/delete", s.handleDeleteAgent)
 	r.Get("/agents/{id}/history", s.handleHistory)
 	r.Get("/search", s.handleSearch)
 
@@ -195,6 +202,87 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- API handlers ---
+
+// maxReportBytes limits the size of an accepted agent report (16 MiB).
+const maxReportBytes = 16 << 20
+
+// handleAPIReport receives a pushed agent report (push model): the agent
+// POSTs its model.AgentReport here on every collect interval. The agent is
+// registered automatically on first report (identified by hostname+ip).
+// Requires the shared Bearer token.
+func (s *Server) handleAPIReport(w http.ResponseWriter, r *http.Request) {
+	const prefix = "Bearer "
+	header := r.Header.Get("Authorization")
+	provided := strings.TrimPrefix(header, prefix)
+	if !strings.HasPrefix(header, prefix) ||
+		subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="cron-checker"`)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var report model.AgentReport
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxReportBytes))
+	if err := dec.Decode(&report); err != nil {
+		if s.metrics != nil {
+			s.metrics.IncReportErrors()
+		}
+		writeError(w, http.StatusBadRequest, "invalid report payload")
+		return
+	}
+	if report.CollectedAt.IsZero() {
+		report.CollectedAt = time.Now().UTC()
+	}
+	if _, err := s.st.UpsertReport(r.Context(), &report); err != nil {
+		if s.metrics != nil {
+			s.metrics.IncReportErrors()
+		}
+		if strings.Contains(err.Error(), "hostname and ip are required") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.log.Error("store report", "hostname", report.Hostname, "error", err)
+		writeError(w, http.StatusInternalServerError, "store report failed")
+		return
+	}
+	if s.metrics != nil {
+		s.metrics.IncReports(report.Hostname)
+	}
+	s.log.InfoContext(r.Context(), "report received",
+		"hostname", report.Hostname, "ip", report.IP, "entries", len(report.Entries))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAPIDeleteAgent removes an agent with all its entries and snapshots.
+func (s *Server) handleAPIDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.agentID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.st.DeleteAgent(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "agent not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDeleteAgent is the UI form counterpart of handleAPIDeleteAgent:
+// deletes the agent and redirects back to the agent list.
+func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.agentID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.st.DeleteAgent(r.Context(), id); err != nil {
+		s.log.Error("delete agent", "id", id, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
 
 func (s *Server) handleAPIAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := s.st.ListAgents(r.Context())

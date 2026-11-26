@@ -41,7 +41,23 @@ func findGauge(t *testing.T, families []*prommodel.MetricFamily, name string, la
 	return 0, false
 }
 
-func TestNewEntryMetricTransitionsToZero(t *testing.T) {
+func pushReport(t *testing.T, st *store.Store, hostname, ip string, entries ...model.CronEntry) int64 {
+	t.Helper()
+	id, err := st.UpsertReport(context.Background(), &model.AgentReport{
+		AgentVersion: model.AgentVersion,
+		Hostname:     hostname,
+		IP:           ip,
+		CollectedAt:  time.Now().UTC(),
+		Timezone:     "UTC",
+		Entries:      entries,
+	})
+	if err != nil {
+		t.Fatalf("upsert report: %v", err)
+	}
+	return id
+}
+
+func TestNewEntryMetricAggregatesPerFile(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -49,26 +65,12 @@ func TestNewEntryMetricTransitionsToZero(t *testing.T) {
 	defer st.Close()
 	ctx := context.Background()
 
-	if _, _, err := st.SyncAgents(ctx, []store.AgentTarget{{Hostname: "host1", IP: "10.0.0.1"}}); err != nil {
-		t.Fatalf("sync: %v", err)
-	}
-	agents, err := st.ListAgents(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	report := &model.AgentReport{
-		AgentVersion: model.AgentVersion,
-		Hostname:     "host1",
-		IP:           "10.0.0.1",
-		CollectedAt:  time.Now().UTC(),
-		Timezone:     "UTC",
-		Entries: []model.CronEntry{
-			{Source: model.SourceSystemCrontab, Path: "/etc/crontab", User: "root", RawLine: "0 0 * * * /bin/new-job", LineNo: 1, Enabled: true},
-		},
-	}
-	if err := st.UpsertReport(ctx, agents[0].ID, report); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
+	// A multi-line script: all its lines must produce ONE series per file.
+	agentID := pushReport(t, st, "host1", "10.0.0.1",
+		model.CronEntry{Source: model.SourceCronHourly, Path: "/etc/cron.hourly/script", User: "root", RawLine: "#!/bin/sh", LineNo: 1, Enabled: true},
+		model.CronEntry{Source: model.SourceCronHourly, Path: "/etc/cron.hourly/script", User: "root", RawLine: "echo a", LineNo: 2, Enabled: true},
+		model.CronEntry{Source: model.SourceCronHourly, Path: "/etc/cron.hourly/script", User: "root", RawLine: "echo b", LineNo: 3, Enabled: true},
+	)
 
 	m := NewMetrics(st, nil)
 	m.refresh(ctx)
@@ -76,18 +78,31 @@ func TestNewEntryMetricTransitionsToZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	labels := map[string]string{"hostname": "host1", "ip": "10.0.0.1", "source": model.SourceSystemCrontab, "raw_line": "0 0 * * * /bin/new-job"}
+	labels := map[string]string{"hostname": "host1", "ip": "10.0.0.1", "source": model.SourceCronHourly, "path": "/etc/cron.hourly/script"}
 	v, ok := findGauge(t, families, "cron_checker_new_entry", labels)
-	if !ok || v != 1 {
-		t.Fatalf("new entry should be 1, got %v (present=%v)", v, ok)
+	if !ok || v != 3 {
+		t.Fatalf("new entry for the file should be 3, got %v (present=%v)", v, ok)
+	}
+	// No per-line series must exist.
+	for _, f := range families {
+		if f.GetName() != "cron_checker_new_entry" {
+			continue
+		}
+		if len(f.GetMetric()) != 1 {
+			t.Fatalf("want exactly 1 new_entry series, got %d", len(f.GetMetric()))
+		}
 	}
 
-	// After Ack the same series must stay exported with value 0.
-	entries, err := st.ListEntries(ctx, agents[0].ID, store.EntryFilter{})
-	if err != nil || len(entries) != 1 {
+	// After Ack all the same series must stay exported with value 0.
+	entries, err := st.ListEntries(ctx, agentID, store.EntryFilter{})
+	if err != nil || len(entries) != 3 {
 		t.Fatalf("entries: %v %v", entries, err)
 	}
-	if err := st.AckEntry(ctx, entries[0].ID); err != nil {
+	var ids []int64
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	if _, err := st.AckEntries(ctx, ids); err != nil {
 		t.Fatal(err)
 	}
 	m.refresh(ctx)
@@ -97,7 +112,7 @@ func TestNewEntryMetricTransitionsToZero(t *testing.T) {
 	}
 	v, ok = findGauge(t, families, "cron_checker_new_entry", labels)
 	if !ok || v != 0 {
-		t.Fatalf("acked entry should stay exported as 0, got %v (present=%v)", v, ok)
+		t.Fatalf("acked file should stay exported as 0, got %v (present=%v)", v, ok)
 	}
 }
 
@@ -109,9 +124,21 @@ func TestAgentsTotalHasHostnameIPLabels(t *testing.T) {
 	defer st.Close()
 	ctx := context.Background()
 
-	if _, _, err := st.SyncAgents(ctx, []store.AgentTarget{{Hostname: "web1", IP: "10.0.0.1"}, {Hostname: "db1", IP: "10.0.0.2"}}); err != nil {
-		t.Fatalf("sync: %v", err)
+	pushReport(t, st, "web1", "10.0.0.1")
+	pushReport(t, st, "db1", "10.0.0.2")
+	// Take db1 offline.
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, a := range agents {
+		if a.Hostname == "db1" {
+			if err := st.MarkAgentOffline(ctx, a.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
 	m := NewMetrics(st, nil)
 	m.refresh(ctx)
 	families, err := m.registry.Gather()
@@ -120,9 +147,9 @@ func TestAgentsTotalHasHostnameIPLabels(t *testing.T) {
 	}
 
 	v, ok := findGauge(t, families, "cron_checker_agents_total",
-		map[string]string{"hostname": "web1", "ip": "10.0.0.1", "status": model.AgentStatusOffline})
+		map[string]string{"hostname": "web1", "ip": "10.0.0.1", "status": model.AgentStatusOnline})
 	if !ok || v != 1 {
-		t.Fatalf("agents_total for web1/offline should be 1, got %v (present=%v)", v, ok)
+		t.Fatalf("agents_total for web1/online should be 1, got %v (present=%v)", v, ok)
 	}
 	v, ok = findGauge(t, families, "cron_checker_agents_total",
 		map[string]string{"hostname": "db1", "ip": "10.0.0.2", "status": model.AgentStatusOffline})
@@ -131,7 +158,7 @@ func TestAgentsTotalHasHostnameIPLabels(t *testing.T) {
 	}
 	// A stale series with the other status must not exist.
 	if _, ok := findGauge(t, families, "cron_checker_agents_total",
-		map[string]string{"hostname": "web1", "ip": "10.0.0.1", "status": model.AgentStatusOnline}); ok {
+		map[string]string{"hostname": "db1", "ip": "10.0.0.2", "status": model.AgentStatusOnline}); ok {
 		t.Fatal("stale online series must not be present")
 	}
 }

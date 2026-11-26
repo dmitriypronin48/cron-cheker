@@ -20,14 +20,14 @@ type Metrics struct {
 	store    *store.Store
 	log      *slog.Logger
 
-	agentsTotal     *prometheus.GaugeVec
-	agentUp         *prometheus.GaugeVec
-	agentLastSeen   *prometheus.GaugeVec
-	entriesTotal    *prometheus.GaugeVec
-	newEntries      *prometheus.GaugeVec
-	newEntry        *prometheus.GaugeVec
-	pollDuration    prometheus.Histogram
-	pollErrorsTotal *prometheus.CounterVec
+	agentsTotal   *prometheus.GaugeVec
+	agentUp       *prometheus.GaugeVec
+	agentLastSeen *prometheus.GaugeVec
+	entriesTotal  *prometheus.GaugeVec
+	newEntries    *prometheus.GaugeVec
+	newEntry      *prometheus.GaugeVec
+	reportsTotal  *prometheus.CounterVec
+	reportErrors  prometheus.Counter
 
 	mu              sync.Mutex
 	knownNewEntries map[newEntryKey]bool // label combos ever reported as new; kept at 0 afterwards
@@ -55,7 +55,7 @@ func NewMetrics(st *store.Store, log *slog.Logger) *Metrics {
 		agentLastSeen: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "cron_checker",
 			Name:      "agent_last_seen_timestamp",
-			Help:      "Unix timestamp of the last successful poll.",
+			Help:      "Unix timestamp of the last received agent report.",
 		}, []string{"hostname", "ip"}),
 		entriesTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "cron_checker",
@@ -70,42 +70,41 @@ func NewMetrics(st *store.Store, log *slog.Logger) *Metrics {
 		newEntry: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "cron_checker",
 			Name:      "new_entry",
-			Help:      "A cron entry first seen within the last 24h: 1 while it is new (unacked), 0 after Ack or after 24h. Labels identify the added line and its agent.",
-		}, []string{"hostname", "ip", "source", "raw_line"}),
-		pollDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Help:      "Number of cron entries first seen within the last 24h (unacked) per agent/source/file. Drops to 0 after Ack or after 24h; the series is kept.",
+		}, []string{"hostname", "ip", "source", "path"}),
+		reportsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "cron_checker",
-			Name:      "poll_duration_seconds",
-			Help:      "Time spent polling a single agent.",
-			Buckets:   prometheus.DefBuckets,
-		}),
-		pollErrorsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Namespace: "cron_checker",
-			Name:      "poll_errors_total",
-			Help:      "Number of failed poll attempts per agent.",
+			Name:      "reports_total",
+			Help:      "Number of agent reports received per agent.",
 		}, []string{"hostname"}),
+		reportErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "cron_checker",
+			Name:      "report_errors_total",
+			Help:      "Number of agent reports rejected due to malformed payload or storage errors.",
+		}),
 	}
 	m.registry = prometheus.NewRegistry()
 	m.registry.MustRegister(
 		collectors.NewGoCollector(),
 		m.agentsTotal, m.agentUp, m.agentLastSeen, m.entriesTotal,
-		m.newEntries, m.newEntry, m.pollDuration, m.pollErrorsTotal,
+		m.newEntries, m.newEntry, m.reportsTotal, m.reportErrors,
 	)
 	return m
 }
 
-// newEntryKey identifies one cron_checker_new_entry series.
+// newEntryKey identifies one cron_checker_new_entry series (one file of one agent).
 type newEntryKey struct {
-	hostname, ip, source, rawLine string
+	hostname, ip, source, path string
 }
 
-// ObservePollDuration records a single-agent poll duration.
-func (m *Metrics) ObservePollDuration(seconds float64) {
-	m.pollDuration.Observe(seconds)
+// IncReports increments the per-hostname received-reports counter.
+func (m *Metrics) IncReports(hostname string) {
+	m.reportsTotal.WithLabelValues(hostname).Inc()
 }
 
-// IncPollError increments the per-hostname poll error counter.
-func (m *Metrics) IncPollError(hostname string) {
-	m.pollErrorsTotal.WithLabelValues(hostname).Inc()
+// IncReportErrors increments the rejected-reports counter.
+func (m *Metrics) IncReportErrors() {
+	m.reportErrors.Inc()
 }
 
 // Handler returns an http.Handler serving /metrics, refreshing gauges first.
@@ -172,17 +171,25 @@ func (m *Metrics) refresh(ctx context.Context) {
 	if err != nil {
 		m.log.WarnContext(ctx, "metrics refresh: list new entries", "error", err)
 	} else {
-		current := make(map[newEntryKey]bool, len(newEntries))
+		// Aggregate per file: one series per (agent, source, path) with the
+		// number of new entries in that file, so multi-line scripts do not
+		// produce one series per line.
+		current := make(map[newEntryKey]int, len(newEntries))
 		for _, e := range newEntries {
-			k := newEntryKey{hostname: e.Hostname, ip: e.IP, source: e.Source, rawLine: e.RawLine}
-			current[k] = true
-			m.newEntry.WithLabelValues(e.Hostname, e.IP, e.Source, e.RawLine).Set(1)
+			path := e.Path
+			if path == "" {
+				path = e.RawLine // e.g. systemd timers without a unit file
+			}
+			current[newEntryKey{hostname: e.Hostname, ip: e.IP, source: e.Source, path: path}]++
+		}
+		for k, n := range current {
+			m.newEntry.WithLabelValues(k.hostname, k.ip, k.source, k.path).Set(float64(n))
 		}
 		// Series seen before but no longer new (acked or older than 24h)
 		// stay exported with value 0 instead of disappearing.
 		for k := range m.knownNewEntries {
-			if !current[k] {
-				m.newEntry.WithLabelValues(k.hostname, k.ip, k.source, k.rawLine).Set(0)
+			if _, ok := current[k]; !ok {
+				m.newEntry.WithLabelValues(k.hostname, k.ip, k.source, k.path).Set(0)
 			}
 		}
 		for k := range current {

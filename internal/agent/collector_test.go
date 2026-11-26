@@ -103,11 +103,12 @@ func TestCollect(t *testing.T) {
 		{"unit":"nonexistent.timer","next":"n/a","last":"n/a","activates":"nonexistent.service"}
 	]`)
 
+	// alice and carol have spool files, so `crontab -l` must NOT be called
+	// for them (dedupe: fakeExec fails on unexpected calls).
 	execFn := fakeExec(t, map[string]fakeResp{
 		"systemctl list-timers --all --no-pager --output=json": {out: systemdJSON},
-		"crontab -l -u alice": {out: []byte("0 6 * * * /home/alice/bin/morning\n")},
-		"crontab -l -u dave":  {err: errors.New("exit status 1: no crontab for dave")},
-		"crontab -l -u root":  {err: errors.New("exit status 1: no crontab for root")},
+		"crontab -l -u dave": {err: errors.New("exit status 1: no crontab for dave")},
+		"crontab -l -u root": {err: errors.New("exit status 1: no crontab for root")},
 	})
 
 	cfg := Config{
@@ -199,10 +200,10 @@ func TestCollect(t *testing.T) {
 	if e.Path != "" || e.Schedule != "" {
 		t.Errorf("nonexistent.timer entry wrong: %+v", e)
 	}
-	// Per-user crontab via `crontab -l`.
-	e = byKey[model.SourceUserCrontab+"||0 6 * * * /home/alice/bin/morning"]
-	if e.User != "alice" || e.Path != "" || e.LineNo != 1 {
-		t.Errorf("crontab -l alice entry wrong: %+v", e)
+	// alice has a spool file: her crontab must appear ONLY from the spool
+	// (no duplicate from `crontab -l` with an empty path).
+	if e, ok := byKey[model.SourceUserCrontab+"||0 6 * * * /home/alice/bin/morning"]; ok {
+		t.Errorf("crontab -l entry for spool user must not appear: %+v", e)
 	}
 
 	// "no crontab for dave/root" must not appear.

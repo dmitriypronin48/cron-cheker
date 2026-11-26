@@ -26,7 +26,7 @@ func env(key, def string) string {
 func main() {
 	configPath := flag.String("config",
 		env("CRON_CHECKER_CONFIG", "/etc/cron-checker/server.yaml"),
-		"path to the server config file (YAML: settings + agent inventory)")
+		"path to the server config file (YAML)")
 	healthcheck := flag.Bool("healthcheck", false, "perform a GET /healthz against the listen address and exit 0/1 (for container healthchecks)")
 	flag.Parse()
 	if *healthcheck {
@@ -62,7 +62,7 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
-	log.Info("config loaded", "path", *configPath, "agents", len(cfg.Agents))
+	log.Info("config loaded", "path", *configPath, "agent_offline_after", cfg.AgentOfflineAfter.String())
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -73,7 +73,7 @@ func main() {
 	log.Info("database opened", "path", cfg.DBPath)
 
 	metrics := server.NewMetrics(st, log)
-	srv, err := server.NewServer(st, metrics, log)
+	srv, err := server.NewServer(st, metrics, log, cfg.Token)
 	if err != nil {
 		log.Error("create server", "error", err)
 		os.Exit(1)
@@ -82,15 +82,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	poller := server.NewPoller(server.PollerConfig{
-		Interval:    cfg.PollInterval,
-		Concurrency: cfg.PollConcurrency,
-		Timeout:     cfg.PollTimeout,
-		Token:       cfg.Token,
-		AgentPort:   cfg.AgentPort,
-		Targets:     func() ([]store.AgentTarget, error) { c, err := server.LoadConfig(*configPath); return c.Agents, err },
-	}, st, log, metrics)
-	go poller.Run(ctx)
+	go server.OfflineLoop(ctx, st, cfg.AgentOfflineAfter, log)
 	go server.CleanupLoop(ctx, st, cfg.SnapshotRetentionDays, cfg.RemovedRetentionHours, log)
 
 	httpSrv := &http.Server{

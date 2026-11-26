@@ -1,6 +1,6 @@
-// Command cron-checker-agent is a passive HTTP server that collects cron
-// entries from the local Linux host and exposes them to the central
-// cron-checker server.
+// Command cron-checker-agent collects cron entries from the local Linux
+// host and pushes them to the central cron-checker server (push model).
+// It also serves /healthz and /metrics locally.
 package main
 
 import (
@@ -30,6 +30,7 @@ func main() {
 // Precedence for every field: flag > env var > config file > built-in default.
 type agentConfig struct {
 	Listen          string `yaml:"listen"`
+	ServerURL       string `yaml:"server_url"`
 	Token           string `yaml:"token"`
 	CollectInterval string `yaml:"collect_interval"`
 	LogLevel        string `yaml:"log_level"`
@@ -53,8 +54,9 @@ func loadAgentConfig(path string) (agentConfig, error) {
 func run() error {
 	fs := flag.NewFlagSet("cron-checker-agent", flag.ExitOnError)
 	configPath := fs.String("config", envOr("CRON_AGENT_CONFIG", "/etc/cron-checker/agent.yaml"), "path to the agent config file (YAML, optional)")
-	listenF := fs.String("listen", "", "HTTP listen address (env LISTEN_ADDR)")
-	tokenF := fs.String("token", "", "bearer token for /api/v1/cron (env CRON_AGENT_TOKEN)")
+	listenF := fs.String("listen", "", "HTTP listen address for /healthz and /metrics (env LISTEN_ADDR)")
+	serverURLF := fs.String("server-url", "", "cron-checker server base URL, e.g. http://server:8090 (env CRON_SERVER_URL)")
+	tokenF := fs.String("token", "", "shared bearer token (env CRON_AGENT_TOKEN)")
 	intervalF := fs.Duration("collect-interval", 0, "how often to re-scan local cron files: 3m, 1h, ... (env COLLECT_INTERVAL)")
 	logLevelF := fs.String("log-level", "", "log level: debug|info|warn|error (env LOG_LEVEL)")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -74,6 +76,14 @@ func run() error {
 	}
 	if listen == "" {
 		listen = ":9300"
+	}
+
+	serverURL := *serverURLF
+	if serverURL == "" {
+		serverURL = envOr("CRON_SERVER_URL", fileCfg.ServerURL)
+	}
+	if serverURL == "" {
+		return fmt.Errorf("server URL is required: set it in the config file (server_url), CRON_SERVER_URL env or -server-url flag")
 	}
 
 	token := *tokenF
@@ -117,6 +127,7 @@ func run() error {
 	logger.Info("starting cron-checker-agent",
 		"version", model.AgentVersion,
 		"listen", listen,
+		"server_url", serverURL,
 		"collect_interval", interval.String(),
 	)
 
@@ -135,6 +146,7 @@ func run() error {
 
 	cache := agent.NewCache(interval, collect)
 	handler := agent.NewHandler(token, cache, metrics, logger)
+	pusher := agent.NewPusher(serverURL, token, interval, cache, metrics, logger)
 
 	srv := &http.Server{
 		Addr:              listen,
@@ -154,6 +166,8 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	go pusher.Run(ctx)
 
 	select {
 	case err := <-errCh:

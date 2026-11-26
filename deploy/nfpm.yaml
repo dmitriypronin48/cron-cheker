@@ -1,13 +1,15 @@
 name: cron-checker-agent
 arch: amd64
 platform: linux
-version: 0.1.0
+version: 0.2.0
 maintainer: cron-checker <noreply@example.com>
-description: Cron checker agent — exposes local cron/systemd-timer state over HTTP
+description: Cron checker agent — collects local cron/systemd-timer state and pushes it to the cron-checker server
 license: MIT
 contents:
   - src: bin/cron-checker-agent-linux-amd64
     dst: /usr/bin/cron-checker-agent
+    file_info:
+      mode: 0755
   - src: deploy/cron-checker-agent.service
     dst: /etc/systemd/system/cron-checker-agent.service
   - src: deploy/agent.config.example.yaml

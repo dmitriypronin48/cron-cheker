@@ -9,12 +9,7 @@ data:
     listen: {{ .Values.listen | quote }}
     db_path: {{ .Values.dbPath | quote }}
     token: {{ .Values.token | quote }}
-    poll_interval: {{ .Values.pollInterval | quote }}
-    poll_concurrency: {{ .Values.pollConcurrency }}
-    poll_timeout: {{ .Values.pollTimeout | quote }}
-    agent_port: {{ .Values.agentPort | quote }}
+    agent_offline_after: {{ .Values.agentOfflineAfter | quote }}
     snapshot_retention_days: {{ .Values.snapshotRetentionDays }}
     removed_retention_hours: {{ .Values.removedRetentionHours }}
     log_level: {{ .Values.logLevel | quote }}
-    agents:
-      {{- toYaml .Values.agents | nindent 6 }}

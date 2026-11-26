@@ -12,6 +12,10 @@
   <nav class="tabs">
     <a href="/agents/{{.Agent.ID}}/history">History</a>
     <a href="/">← All agents</a>
+    <form method="post" action="/agents/{{.Agent.ID}}/delete" class="inline"
+          onsubmit="return confirm('Delete agent {{.Agent.Hostname}} with all its entries and history?')">
+      <button type="submit" class="danger">Delete agent</button>
+    </form>
   </nav>
 </div>
 

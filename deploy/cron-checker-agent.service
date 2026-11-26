@@ -1,5 +1,5 @@
 [Unit]
-Description=cron-checker agent (passive cron inventory collector)
+Description=cron-checker agent (collects cron inventory and pushes it to the server)
 Documentation=https://example.com/cron-checker
 After=network.target
 Wants=network.target

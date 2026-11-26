@@ -61,19 +61,17 @@ func TestFingerprintKnownVector(t *testing.T) {
 func TestUpsertReportLifecycle(t *testing.T) {
 	s, ctx := testStore(t)
 
-	id, err := s.AddAgent(ctx, "host1", "10.0.0.1")
-	if err != nil {
-		t.Fatalf("add agent: %v", err)
-	}
-	if id2, err := s.AddAgent(ctx, "host1", "10.0.0.1"); err != nil || id2 != id {
-		t.Fatalf("add agent dup: id2=%d err=%v", id2, err)
-	}
-
 	e1 := entry(model.SourceCronD, "0 1 * * * /opt/job1.sh", 1)
 	e2 := entry(model.SourceCronD, "0 2 * * * /opt/job2.sh", 2)
 
-	if err := s.UpsertReport(ctx, id, report(e1, e2)); err != nil {
+	// The agent is auto-registered on the first report.
+	id, err := s.UpsertReport(ctx, report(e1, e2))
+	if err != nil {
 		t.Fatalf("upsert 1: %v", err)
+	}
+	// The same (hostname, ip) reuses the same agent row.
+	if id2, err := s.UpsertReport(ctx, report(e1, e2)); err != nil || id2 != id {
+		t.Fatalf("upsert same agent: id2=%d err=%v", id2, err)
 	}
 
 	a, err := s.GetAgent(ctx, id)
@@ -89,7 +87,7 @@ func TestUpsertReportLifecycle(t *testing.T) {
 
 	// Second report: e1 unchanged, e2 replaced by e3.
 	e3 := entry(model.SourceCronD, "0 3 * * * /opt/job3.sh", 3)
-	if err := s.UpsertReport(ctx, id, report(e1, e3)); err != nil {
+	if _, err := s.UpsertReport(ctx, report(e1, e3)); err != nil {
 		t.Fatalf("upsert 2: %v", err)
 	}
 
@@ -161,7 +159,7 @@ func TestUpsertReportLifecycle(t *testing.T) {
 
 	// Snapshots.
 	snaps, err := s.ListSnapshots(ctx, id, 10)
-	if err != nil || len(snaps) != 2 {
+	if err != nil || len(snaps) != 3 { // one snapshot per received report
 		t.Fatalf("snapshots: %v %d", err, len(snaps))
 	}
 	var decoded model.AgentReport
@@ -176,16 +174,13 @@ func TestUpsertReportLifecycle(t *testing.T) {
 func TestCleanup(t *testing.T) {
 	s, ctx := testStore(t)
 
-	id, err := s.AddAgent(ctx, "host1", "10.0.0.1")
-	if err != nil {
-		t.Fatalf("add agent: %v", err)
-	}
 	e1 := entry(model.SourceCronD, "0 1 * * * /opt/job1.sh", 1)
-	if err := s.UpsertReport(ctx, id, report(e1)); err != nil {
+	id, err := s.UpsertReport(ctx, report(e1))
+	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 	e2 := entry(model.SourceCronD, "0 2 * * * /opt/job2.sh", 2)
-	if err := s.UpsertReport(ctx, id, report(e2)); err != nil {
+	if _, err := s.UpsertReport(ctx, report(e2)); err != nil {
 		t.Fatalf("upsert 2: %v", err)
 	}
 
@@ -217,15 +212,12 @@ func TestCleanup(t *testing.T) {
 
 func TestListAgentsAndFilters(t *testing.T) {
 	s, ctx := testStore(t)
-	id, err := s.AddAgent(ctx, "host1", "10.0.0.1")
-	if err != nil {
-		t.Fatalf("add agent: %v", err)
-	}
 	e1 := entry(model.SourceUserCrontab, "0 1 * * * /bin/a", 1)
 	e1.User = "alice"
 	e2 := entry(model.SourceCronD, "0 2 * * * /bin/b", 2)
 	e2.User = "root"
-	if err := s.UpsertReport(ctx, id, report(e1, e2)); err != nil {
+	id, err := s.UpsertReport(ctx, report(e1, e2))
+	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 

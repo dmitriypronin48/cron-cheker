@@ -4,7 +4,7 @@ package model
 import "time"
 
 // AgentVersion is the current version of the agent binary.
-const AgentVersion = "0.1.0"
+const AgentVersion = "0.2.0"
 
 // Sources of cron entries.
 const (

@@ -1,6 +1,6 @@
-// Package agent implements the cron-checker agent: a passive HTTP server
-// that collects cron entries from the local Linux host and exposes them
-// over an authenticated API.
+// Package agent implements the cron-checker agent: it collects cron
+// entries from the local Linux host and pushes them to the central server
+// (push model). It also exposes /healthz and /metrics over HTTP.
 package agent
 
 import (
@@ -68,9 +68,8 @@ func defaultExecFunc(name string, args ...string) ([]byte, error) {
 // silently: a host without systemd timers or cron.d must still report.
 func Collect(cfg Config) ([]model.CronEntry, error) {
 	var entries []model.CronEntry
-	entries = append(entries, collectSpoolDir(cfg.SpoolCronCrontabs, model.SourceUserCrontab, false)...)
-	// /var/spool/cron may itself contain the crontabs subdir on Debian; skip it.
-	entries = append(entries, collectSpoolDir(cfg.SpoolCron, model.SourceUserCrontab, true)...)
+	spoolEntries, spoolUsers := collectSpoolDirs(cfg)
+	entries = append(entries, spoolEntries...)
 	entries = append(entries, collectCrontabFile(cfg.EtcCrontab, model.SourceSystemCrontab, "root")...)
 	entries = append(entries, collectDirFiles(cfg.CronD, model.SourceCronD, "root")...)
 	entries = append(entries, collectPeriodicDir(cfg.CronHourly, model.SourceCronHourly)...)
@@ -78,8 +77,28 @@ func Collect(cfg Config) ([]model.CronEntry, error) {
 	entries = append(entries, collectPeriodicDir(cfg.CronWeekly, model.SourceCronWeekly)...)
 	entries = append(entries, collectPeriodicDir(cfg.CronMonthly, model.SourceCronMonthly)...)
 	entries = append(entries, collectSystemdTimers(cfg)...)
-	entries = append(entries, collectUserCrontabs(cfg)...)
+	// `crontab -l` is a fallback for users whose crontab was NOT read from a
+	// spool file: otherwise every user crontab would be reported twice
+	// (once as a spool file, once as command output).
+	entries = append(entries, collectUserCrontabs(cfg, spoolUsers)...)
 	return entries, nil
+}
+
+// collectSpoolDirs reads both per-user spool dirs and returns the entries
+// together with the set of users whose crontab was read from a file.
+func collectSpoolDirs(cfg Config) ([]model.CronEntry, map[string]bool) {
+	var entries []model.CronEntry
+	users := map[string]bool{}
+	for _, e := range collectSpoolDir(cfg.SpoolCronCrontabs, model.SourceUserCrontab, false) {
+		entries = append(entries, e)
+		users[e.User] = true
+	}
+	// /var/spool/cron may itself contain the crontabs subdir on Debian; skip it.
+	for _, e := range collectSpoolDir(cfg.SpoolCron, model.SourceUserCrontab, true) {
+		entries = append(entries, e)
+		users[e.User] = true
+	}
+	return entries, users
 }
 
 // ParseCrontabContent parses crontab file content into entries.
@@ -287,8 +306,9 @@ func parseOnCalendar(content []byte) []string {
 }
 
 // collectUserCrontabs runs `crontab -l -u <user>` for every user from the
-// passwd file. "no crontab" errors are ignored; other errors are skipped.
-func collectUserCrontabs(cfg Config) []model.CronEntry {
+// passwd file, except users in skip (their crontab was already read from a
+// spool file). "no crontab" errors are ignored; other errors are skipped.
+func collectUserCrontabs(cfg Config, skip map[string]bool) []model.CronEntry {
 	if cfg.ExecFunc == nil {
 		return nil
 	}
@@ -298,6 +318,9 @@ func collectUserCrontabs(cfg Config) []model.CronEntry {
 	}
 	var entries []model.CronEntry
 	for _, user := range users {
+		if skip[user] {
+			continue
+		}
 		out, err := cfg.ExecFunc("crontab", "-l", "-u", user)
 		if err != nil {
 			var exitErr *exec.ExitError

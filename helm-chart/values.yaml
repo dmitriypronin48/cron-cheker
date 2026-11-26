@@ -1,6 +1,7 @@
 # Default values for cron-checker-server.
 # The chart deploys the central server only; agents run on Linux hosts
-# outside Kubernetes and are listed in the `agents` inventory below.
+# outside Kubernetes and push their reports to the server (push model) —
+# no agent inventory is configured here, agents register automatically.
 
 image:
   repository: cron-checker-server
@@ -12,19 +13,12 @@ image:
 token: "change-me"
 listen: ":8090"
 dbPath: /data/cron-checker.db
-pollInterval: 300s
-pollConcurrency: 10
-pollTimeout: 15s
-agentPort: "9300"
+# An agent is marked offline when its last report is older than this
+# (~3x the agent collect_interval).
+agentOfflineAfter: 15m
 snapshotRetentionDays: 7
 removedRetentionHours: 72
 logLevel: info
-
-# Agent inventory: one hostname/ip pair per line. Agents removed from this
-# list are deleted from the web UI and the DB on the next poll cycle.
-agents:
-  - hostname: web1
-    ip: 192.168.0.10
 
 service:
   type: ClusterIP

@@ -63,12 +63,6 @@ func Fingerprint(e model.CronEntry) string {
 	return hex.EncodeToString(h[:])
 }
 
-// AgentTarget is one agent entry from the server config file (inventory).
-type AgentTarget struct {
-	Hostname string `yaml:"hostname"`
-	IP       string `yaml:"ip"`
-}
-
 // AgentRow is a single agent with computed entry counts.
 type AgentRow struct {
 	ID           int64
@@ -220,21 +214,33 @@ func (s *Store) ListAgents(ctx context.Context) ([]AgentRow, error) {
 	return out, rows.Err()
 }
 
-// UpsertReport stores an agent report: updates agent info, upserts entries,
-// marks missing active entries as removed, and stores the raw snapshot.
-func (s *Store) UpsertReport(ctx context.Context, agentID int64, report *model.AgentReport) error {
+// UpsertReport stores an agent report: finds or creates the agent by
+// (hostname, ip), updates agent info, upserts entries, marks missing active
+// entries as removed, and stores the raw snapshot. Returns the agent id.
+func (s *Store) UpsertReport(ctx context.Context, report *model.AgentReport) (int64, error) {
+	if strings.TrimSpace(report.Hostname) == "" || strings.TrimSpace(report.IP) == "" {
+		return 0, fmt.Errorf("report: hostname and ip are required")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("upsert report begin: %w", err)
+		return 0, fmt.Errorf("upsert report begin: %w", err)
 	}
 	defer tx.Rollback()
 
 	now := report.CollectedAt.UTC().Format(time.RFC3339)
-	_, err = tx.ExecContext(ctx,
-		`UPDATE agents SET agent_version = ?, timezone = ?, last_seen_at = ?, status = 'online' WHERE id = ?`,
-		report.AgentVersion, report.Timezone, now, agentID)
+	var agentID int64
+	err = tx.QueryRowContext(ctx,
+		`INSERT INTO agents(hostname, ip, agent_version, timezone, last_seen_at, status)
+         VALUES(?, ?, ?, ?, ?, 'online')
+         ON CONFLICT(hostname, ip) DO UPDATE SET
+             agent_version = excluded.agent_version,
+             timezone = excluded.timezone,
+             last_seen_at = excluded.last_seen_at,
+             status = 'online'
+         RETURNING id`,
+		report.Hostname, report.IP, report.AgentVersion, report.Timezone, now).Scan(&agentID)
 	if err != nil {
-		return fmt.Errorf("upsert report agent: %w", err)
+		return 0, fmt.Errorf("upsert report agent: %w", err)
 	}
 
 	seen := make(map[string]bool, len(report.Entries))
@@ -255,33 +261,36 @@ func (s *Store) UpsertReport(ctx context.Context, agentID int64, report *model.A
                  enabled = excluded.enabled`,
 			agentID, e.Source, e.Path, e.User, e.RawLine, e.LineNo, e.Schedule, enabled, fp, now)
 		if err != nil {
-			return fmt.Errorf("upsert entry: %w", err)
+			return 0, fmt.Errorf("upsert entry: %w", err)
 		}
 	}
 
 	// Mark active entries not present in this report as removed.
 	missing, err := s.missingFingerprints(ctx, tx, agentID, seen)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, fp := range missing {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE cron_entries SET status = 'removed', last_seen_at = ? WHERE agent_id = ? AND fingerprint = ?`,
 			now, agentID, fp); err != nil {
-			return fmt.Errorf("mark entry removed: %w", err)
+			return 0, fmt.Errorf("mark entry removed: %w", err)
 		}
 	}
 
 	payload, err := json.Marshal(report)
 	if err != nil {
-		return fmt.Errorf("marshal snapshot: %w", err)
+		return 0, fmt.Errorf("marshal snapshot: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO cron_snapshots(agent_id, collected_at, payload) VALUES(?, ?, ?)`,
 		agentID, now, string(payload)); err != nil {
-		return fmt.Errorf("insert snapshot: %w", err)
+		return 0, fmt.Errorf("insert snapshot: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("upsert report commit: %w", err)
+	}
+	return agentID, nil
 }
 
 // missingFingerprints returns fingerprints of active entries for the agent not in seen.
@@ -314,6 +323,20 @@ func (s *Store) MarkAgentOffline(ctx context.Context, id int64) error {
 	return nil
 }
 
+// MarkStaleAgentsOffline marks online agents whose last report is older than
+// offlineAfter as offline. Returns the number of agents marked.
+func (s *Store) MarkStaleAgentsOffline(ctx context.Context, offlineAfter time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-offlineAfter).Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE agents SET status = 'offline'
+         WHERE status = 'online' AND (last_seen_at IS NULL OR last_seen_at < ?)`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("mark stale agents offline: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // DeleteAgent removes an agent with all its entries and snapshots
 // (foreign keys are ON DELETE CASCADE).
 func (s *Store) DeleteAgent(ctx context.Context, id int64) error {
@@ -325,44 +348,6 @@ func (s *Store) DeleteAgent(ctx context.Context, id int64) error {
 		return fmt.Errorf("delete agent %d: %w", id, sql.ErrNoRows)
 	}
 	return nil
-}
-
-// SyncAgents reconciles the agents table with the desired inventory from the
-// config file: missing agents are added, agents absent from the inventory are
-// deleted (together with their entries and snapshots). Returns the numbers of
-// added and removed agents.
-func (s *Store) SyncAgents(ctx context.Context, targets []AgentTarget) (added, removed int, err error) {
-	desired := make(map[string]bool, len(targets))
-	for _, t := range targets {
-		hostname, ip := strings.TrimSpace(t.Hostname), strings.TrimSpace(t.IP)
-		if hostname == "" || ip == "" {
-			return 0, 0, fmt.Errorf("agent inventory: hostname and ip are required (got %q, %q)", t.Hostname, t.IP)
-		}
-		desired[hostname+"\x00"+ip] = true
-		res, err := s.db.ExecContext(ctx,
-			`INSERT INTO agents(hostname, ip) VALUES(?, ?) ON CONFLICT(hostname, ip) DO NOTHING`, hostname, ip)
-		if err != nil {
-			return 0, 0, fmt.Errorf("sync add agent: %w", err)
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			added++
-		}
-	}
-
-	current, err := s.ListAgents(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, a := range current {
-		if desired[a.Hostname+"\x00"+a.IP] {
-			continue
-		}
-		if err := s.DeleteAgent(ctx, a.ID); err != nil {
-			return added, removed, err
-		}
-		removed++
-	}
-	return added, removed, nil
 }
 
 // ListNewEntries returns entries first seen within the last 24h that are still
@@ -507,11 +492,16 @@ func (s *Store) AckEntries(ctx context.Context, ids []int64) (int64, error) {
 
 // Search finds entries by raw_line substring across all agents.
 func (s *Store) Search(ctx context.Context, q string) ([]SearchRow, error) {
+	like := "%" + escapeLike(q) + "%"
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+entryColumns+`, a.hostname, a.ip
         FROM cron_entries e JOIN agents a ON a.id = e.agent_id
         WHERE e.raw_line LIKE ? ESCAPE '\'
-        ORDER BY a.hostname, e.source LIMIT 200`, "%"+escapeLike(q)+"%")
+           OR e.user LIKE ? ESCAPE '\'
+           OR e.path LIKE ? ESCAPE '\'
+           OR a.hostname LIKE ? ESCAPE '\'
+           OR a.ip LIKE ? ESCAPE '\'
+        ORDER BY a.hostname, e.source LIMIT 200`, like, like, like, like, like)
 	if err != nil {
 		return nil, fmt.Errorf("search: %w", err)
 	}

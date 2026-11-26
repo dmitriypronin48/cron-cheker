@@ -1,7 +1,7 @@
 BIN_DIR := bin
 AGENT := $(BIN_DIR)/cron-checker-agent
 SERVER := $(BIN_DIR)/cron-checker-server
-VERSION := 0.1.0
+VERSION := 0.2.0
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: all build build-linux-amd64 build-linux-arm64 test vet clean package-deb package-rpm docker-image

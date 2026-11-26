@@ -21,11 +21,13 @@ const (
 type Metrics struct {
 	registry *prometheus.Registry
 
-	Up            prometheus.Gauge
-	LastCollect   prometheus.Gauge
-	EntriesTotal  *prometheus.GaugeVec
-	CollectErrors prometheus.Counter
-	HTTPRequests  *prometheus.CounterVec
+	Up                prometheus.Gauge
+	LastCollect       prometheus.Gauge
+	EntriesTotal      *prometheus.GaugeVec
+	CollectErrors     prometheus.Counter
+	HTTPRequests      *prometheus.CounterVec
+	PushErrors        prometheus.Counter
+	LastPushTimestamp prometheus.Gauge
 }
 
 // NewMetrics creates and registers all agent metrics on a new registry.
@@ -68,9 +70,22 @@ func NewMetrics() *Metrics {
 			Name:      "http_requests_total",
 			Help:      "HTTP requests served, by route pattern, method and status code.",
 		}, []string{"path", "method", "code"}),
+		PushErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      "push_errors_total",
+			Help:      "Number of failed report pushes to the central server.",
+		}),
+		LastPushTimestamp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      "last_push_timestamp",
+			Help:      "Unix timestamp of the last successful report push to the server.",
+		}),
 	}
 	m.Up.Set(1)
-	reg.MustRegister(m.Up, m.LastCollect, m.EntriesTotal, m.CollectErrors, m.HTTPRequests)
+	reg.MustRegister(m.Up, m.LastCollect, m.EntriesTotal, m.CollectErrors, m.HTTPRequests,
+		m.PushErrors, m.LastPushTimestamp)
 	return m
 }
 
