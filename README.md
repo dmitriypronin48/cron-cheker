@@ -238,19 +238,20 @@ cron_checker_agent_last_push_timestamp
 cron_checker_agent_http_requests_total{path,method,code}
 ```
 
-Пример scrape-config:
+Пример scrape-config (достаточно скрейпить только сервер — все данные
+об агентах уже есть в его метриках):
 
 ```yaml
 scrape_configs:
   - job_name: cron-checker-server
     static_configs:
       - targets: ["cron-checker:8090"]
-  - job_name: cron-checker-agent
-    static_configs:
-      - targets:
-          - host1.example:9300
-          - host2.example:9300
 ```
+
+Скрейпить агентов не обязательно: агент пушит данные на сервер сам.
+Его локальный `/metrics` на `:9300` остаётся доступен опционально —
+например, для алертинга на `cron_checker_agent_push_errors_total`
+(агент не может доставить отчёт на сервер).
 
 ## Kubernetes (Helm)
 
