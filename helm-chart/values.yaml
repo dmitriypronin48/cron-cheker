@@ -21,8 +21,12 @@ removedRetentionHours: 72
 logLevel: info
 
 service:
+  # In the push model agents connect TO the server: if they run outside the
+  # cluster, expose the service via NodePort/LoadBalancer (or the ingress
+  # below) and use that address in the agents' server_url.
   type: ClusterIP
   port: 8090
+  # nodePort: 30090   # only used when type: NodePort
 
 ingress:
   enabled: true
